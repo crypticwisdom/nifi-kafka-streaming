@@ -3,6 +3,10 @@
 
 A production-ready streaming data pipeline that ingests CSV files and publishes records to Kafka topics in real-time, demonstrating modern data engineering practices with event-driven architecture.
 
+> This pipeline mirrors the same NiFi → Kafka architecture used in 
+> production telecom CDR processing systems, adapted here with 
+> financial risk data for open demonstration.
+
 ---
 
 ## 📑 Table of Contents
