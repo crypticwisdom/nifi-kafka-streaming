@@ -1,677 +1,199 @@
-# 📊 Real-Time Data Streaming Pipeline
-## Apache NiFi → Apache Kafka (Dockerized)
+# NiFi → Kafka Streaming Ingestion
 
-A production-ready streaming data pipeline that ingests CSV files and publishes records to Kafka topics in real-time, demonstrating modern data engineering practices with event-driven architecture.
+![Apache NiFi](https://img.shields.io/badge/Apache%20NiFi-1.23-728E9B)
+![Apache Kafka](https://img.shields.io/badge/Apache%20Kafka-Confluent%207.3-231F20?logo=apachekafka&logoColor=white)
+![Docker Compose](https://img.shields.io/badge/Docker%20Compose-one%20command-2496ED?logo=docker&logoColor=white)
+![Python](https://img.shields.io/badge/flow%20as%20code-Python-3776AB?logo=python&logoColor=white)
 
-> This pipeline mirrors the same NiFi → Kafka architecture used in 
-> production telecom CDR processing systems, adapted here with 
-> financial risk data for open demonstration.
+A containerised **streaming ingestion pipeline**. Apache NiFi watches a landing folder for CSV files, cleans and filters each record with SQL, and publishes the records as JSON events to a partitioned **Kafka** topic. Anything that fails goes to a dead-letter folder instead of being lost.
 
----
+The NiFi flow is **deployed as code** through NiFi's REST API, so the whole stack (broker, topic, NiFi and a running flow) starts with **one command, with no clicking**.
 
-## 📑 Table of Contents
+> This mirrors the NiFi → Kafka ingestion pattern used for telecom CDR (call detail record) processing in production, adapted here to a public financial-risk dataset.
 
-1. [Overview](#overview)
-2. [Architecture](#architecture)
-3. [Prerequisites](#prerequisites)
-4. [Quick Start](#quick-start)
-5. [Detailed Setup Guide](#detailed-setup-guide)
-6. [NiFi Configuration](#nifi-configuration)
-7. [Kafka Setup](#kafka-setup)
-8. [Processor Configuration Reference](#processor-configuration-reference)
-9. [Testing the Pipeline](#testing-the-pipeline)
-10. [Troubleshooting](#troubleshooting)
+<p align="center">
+  <img src="docs/nifi-flow.png" alt="The deployed NiFi flow after processing the sample file" width="100%"/>
+</p>
 
 ---
 
-## 🎯 Overview
+## ⚡ Run it
 
-This project implements a real-time streaming ETL pipeline that:
-- Monitors a directory for incoming CSV files
-- Processes and transforms loan application data
-- Filters records based on data quality rules
-- Streams clean JSON records to Kafka topics for real-time consumption
+**Requirements:** Docker with Compose v2 and about 4 GB of RAM for Docker.
 
-**Data Flow:**
-```
-CSV Files → NiFi (Ingest → Split → Filter → Transform) → Kafka Topics → [Downstream Consumers]
+```bash
+git clone https://github.com/crypticwisdom/nifi-kafka-streaming.git && cd nifi-kafka-streaming
+docker compose up -d
 ```
 
-### Technology Stack
+In about 2 minutes:
 
-| Component | Purpose | Why Chosen |
-|-----------|---------|------------|
-| **Apache NiFi** | Data ingestion & streaming | Visual workflow development, built-in Kafka integration, real-time processing |
-| **Apache Kafka** | Message broker & streaming platform | Scalable event streaming, decoupled architecture, real-time data distribution |
-| **Docker** | Containerization | Reproducible environment, easy deployment, service orchestration |
+1. **Kafka** is healthy and `kafka-init` has created the `financial_risk` topic (3 partitions).
+2. **NiFi** starts and `flow-deployer` builds, enables and starts the flow.
+3. The sample file in `data/input/` (15,000 rows) is picked up and **10,834 clean records** are published to Kafka.
 
-### Dataset
+**See the events:**
 
-The pipeline processes **financial risk assessment data** containing:
-- **Demographics**: Age, Income
-- **Credit Metrics**: Credit Score, Loan Amount
-- **Loan Details**: Purpose, Employment Status
-- **Risk Indicators**: Payment History, Risk Rating
+```bash
+docker compose exec kafka kafka-console-consumer \
+  --bootstrap-server kafka:29092 --topic financial_risk --from-beginning --max-messages 5
+```
 
-**Output**: Standardized JSON records with snake_case field names, filtered for data quality (non-null income and credit score).
+**Count them per partition:**
+
+```bash
+docker compose exec kafka kafka-run-class kafka.tools.GetOffsetShell \
+  --bootstrap-server kafka:29092 --topic financial_risk
+```
+
+**Stream more data.** Drop any CSV with the same columns into `data/input/` and it is published within about 10 seconds, exactly once.
+
+**Open the NiFi UI** at http://localhost:8080/nifi to see the `csv-to-kafka` process group, live counters and data provenance.
+
+Clients on your machine can connect to Kafka at `localhost:9092`.
+
+**Tear down:**
+
+```bash
+docker compose down -v
+```
+
+<p align="center">
+  <img src="docs/kafka-output.png" alt="Terminal output showing the stack, the flow deployment and records in Kafka" width="100%"/>
+</p>
 
 ---
 
 ## 🏗️ Architecture
 
-```
-┌─────────────────┐      ┌──────────────────────────────────────┐      ┌─────────────────┐
-│   CSV Files     │      │          Apache NiFi                 │      │  Apache Kafka   │
-│  (./data/input) │ ───► │  GetFile → Split → Filter → Format   │ ───► │  (Topic: *)     │
-└─────────────────┘      └──────────────────────────────────────┘      └─────────────────┘
-                                                                                 │
-                                                                                 ▼
-                                                                        ┌─────────────────┐
-                                                                        │   Downstream    │
-                                                                        │   Consumers     │
-                                                                        └─────────────────┘
-```
+```mermaid
+flowchart LR
+    subgraph HOST["Your machine"]
+        IN[/"data/input/*.csv<br/>(landing zone)"/]
+        DLQ[/"data/dead-letter/<br/>(failed files)"/]
+        C["Consumers<br/>localhost:9092"]
+    end
 
-**Processing Stages:**
-1. **GetFile**: Monitors `/data/input/` for new CSV files
-2. **SplitRecord**: Splits CSV into individual records
-3. **QueryRecord**: Applies SQL-based filtering and field selection
-4. **PublishKafkaRecord_2_6**: Publishes JSON records to Kafka topic
-5. **LogMessage**: Captures processing logs and errors
+    subgraph NIFI["Apache NiFi · process group csv-to-kafka"]
+        L["ListFile<br/>every 10 s, tracks state"] --> F[FetchFile]
+        F --> Q["QueryRecord<br/>SQL clean + filter<br/>CSV → JSON"]
+        Q -- clean --> P["PublishKafkaRecord_2_6<br/>acks=all · snappy"]
+        F -- failure --> D[PutFile]
+        Q -- failure --> D
+        P -- failure --> D
+    end
 
----
+    subgraph KAFKA["Kafka (Confluent 7.3)"]
+        T[("topic financial_risk<br/>3 partitions")]
+    end
 
-## ✅ Prerequisites
-
-Before starting, ensure you have:
-
-- **Docker Desktop** (or Docker Engine) v20.10+
-- **Docker Compose** v2.0+
-- **Minimum 4GB RAM** allocated to Docker
-- **10GB free disk space**
-- **Stable internet connection** (for downloading images)
-
-**Verify installations:**
-```bash
-docker --version
-docker compose version
+    DEP["flow-deployer<br/>(Python · NiFi REST API)"] -. "builds + starts flow" .-> NIFI
+    INIT["kafka-init"] -. "creates topic" .-> T
+    IN --> L
+    P --> T
+    D --> DLQ
+    T --> C
 ```
 
----
+| Service | Role |
+|---|---|
+| `zookeeper`, `kafka` | Message broker. It has two listeners: `kafka:29092` inside Docker and `localhost:9092` for your machine. |
+| `kafka-init` | Creates the topic idempotently (`--if-not-exists`), then exits. Auto topic creation is turned off on purpose. |
+| `nifi` | The ingestion engine. `data/input` is mounted **read-only**, so the pipeline can never modify or delete source files. |
+| `flow-deployer` | `scripts/deploy_flow.py` builds the flow through NiFi's REST API, enables controller services and starts it. It skips the build if the flow already exists, so re-running is safe. |
 
-## 🚀 Quick Start
+### The flow, step by step
 
-### Step 1: Clone Repository
-```bash
-git clone https://github.com/yourusername/nifi-kafka-streaming.git
-cd nifi-kafka-streaming
-```
+| # | Processor | What it does |
+|---|---|---|
+| 1 | **ListFile** | Polls `/data/input` for `*.csv` every 10 s. It keeps **state** of files it has already listed, so each file is processed **once**. |
+| 2 | **FetchFile** | Reads the file's content. The whole file is one FlowFile, and records are streamed through it rather than split. |
+| 3 | **QueryRecord** | Runs SQL over the records. It renames fields to snake_case, casts types and drops rows where `Income` or `Credit Score` is null. A fixed Avro schema on the writer defines the output contract. |
+| 4 | **PublishKafkaRecord_2_6** | Publishes each record as its own Kafka message with `acks=all` and snappy compression. |
+| ✗ | **PutFile → dead-letter** | Failures from any stage are written to `data/dead-letter/` for inspection and replay. |
 
-### Step 2: Start Services
-```bash
-docker compose up -d
-```
+**Output event** (one Kafka message per record):
 
-⏱️ **Expected Startup Time:** 3-5 minutes
-
-### Step 3: Verify Services
-```bash
-docker compose ps
-```
-
-All services should show status as `Up`.
-
-### Step 4: Access NiFi UI
-- **URL**: http://localhost:8080/nifi
-- **Wait**: 2-3 minutes for NiFi to fully initialize
-
----
-
-## 📋 Detailed Setup Guide
-
-### 1. Project Structure
-
-```
-nifi-kafka/
-│
-├── docker-compose.yaml           # Service orchestration
-├── nifi-templates/
-│   └── CSV-TO-INGESTION-2.xml   # Pre-configured NiFi flow
-│
-├── data/
-│   └── input/                   # Place CSV files here
-│       └── financial_risk_assessment.csv
-│
-└── README.md
-```
-
----
-
-### 2. Docker Compose Configuration
-
-The `docker-compose.yaml` defines three services:
-
-```yaml
-services:
-  zookeeper:    # Kafka dependency
-  kafka:        # Message broker
-  nifi:         # Data processing engine
-```
-
-**Network**: All services communicate via `nifi-kafka-net` bridge network.
-
-**Volumes**:
-- `./data/input:/data/input` - CSV input directory
-- `nifi-data:/opt/nifi/nifi-current` - NiFi persistent storage
-
----
-
-### 3. Start the Environment
-
-```bash
-# Start all services in detached mode
-docker compose up -d
-
-# View logs (optional)
-docker compose logs -f nifi
-docker compose logs -f kafka
-
-# Check service health
-docker compose ps
-```
-
-**Expected Output:**
-```
-NAME                  STATUS
-nifi-kafka-nifi-1     Up (healthy)
-nifi-kafka-kafka-1    Up
-nifi-kafka-zookeeper-1 Up
-```
-
----
-
-## ⚙️ NiFi Configuration
-
-### Option A: Import Pre-configured Template (Recommended)
-
-**Step 1: Access NiFi UI**
-- Navigate to http://localhost:8080/nifi
-- Wait for initialization (look for blank canvas)
-
-**Step 2: Upload Template**
-1. Click the **Upload Template** icon (📤) in the toolbar
-2. Click **"Select Template"**
-3. Navigate to `nifi-templates/CSV-TO-INGESTION-2.xml`
-4. Click **"Upload"**
-
-**Step 3: Add Template to Canvas**
-1. Drag the **Template** icon (📄) from toolbar onto canvas
-2. Select **"CSV-TO-INGESTION-2"** from dropdown
-3. Click **"Add"**
-
-**Step 4: Configure Controller Services**
-1. Right-click on canvas → **"Configure"**
-2. Go to **"Controller Services"** tab
-3. Enable the following services (click ⚡ icon):
-   - **CSVReader**
-   - **JsonRecordSetWriter**
-
-**Step 5: Start the Flow**
-1. Select all processors (Ctrl+A / Cmd+A)
-2. Right-click → **"Start"**
-
----
-
-### Option B: Manual Configuration
-
-If building the flow manually, see [Processor Configuration Reference](#processor-configuration-reference) section below.
-
----
-
-## 📡 Kafka Setup
-
-### 1. Create Kafka Topic
-
-```bash
-# Access Kafka container
-docker exec -it nifi-kafka-kafka-1 bash
-
-# Create topic
-kafka-topics --create \
-  --topic financial_risk \
-  --bootstrap-server localhost:9092 \
-  --partitions 1 \
-  --replication-factor 1
-
-# Verify topic creation
-kafka-topics --list --bootstrap-server localhost:9092
-```
-
-**Expected Output:**
-```
-financial_risk
-```
-
----
-
-### 2. Test Kafka Consumer
-
-Monitor incoming messages in real-time:
-
-```bash
-kafka-console-consumer \
-  --topic financial_risk \
-  --bootstrap-server localhost:9092 \
-  --from-beginning
-```
-
-**Sample Output:**
 ```json
 {"age":49,"income":72799.0,"credit_score":688,"loan_amount":45713.0,"loan_purpose":"Business","employment_status":"Unemployed","payment_history":"Poor","risk_rating":"Low"}
-{"age":57,"income":55687.0,"credit_score":690,"loan_amount":33835.0,"loan_purpose":"Auto","employment_status":"Employed","payment_history":"Fair","risk_rating":"Medium"}
 ```
 
+**Verified result:** 15,000 input rows, minus 4,166 with a null Income or Credit Score, gives **10,834 events**. That is exactly what lands in Kafka, and adding a second file adds only that file's records.
+
 ---
 
-### 3. Add Sample Data
+## 🧠 Design choices
 
-Place your CSV file in the monitored directory:
+**The flow is code, not a template you click through.** NiFi flows are often shared as XML templates that someone has to import, wire up and enable by hand. Here the flow is defined in Python and deployed through the REST API, so it is reviewable in a pull request, reproducible and ready for CI. An exported copy is in `nifi-templates/csv-to-kafka.flow.json` if you prefer to import it manually (in the NiFi UI, add a Process Group and choose *Upload*).
 
-```bash
-# Copy sample CSV
-cp financial_risk_assessment.csv data/input/
+**ListFile + FetchFile instead of GetFile.** `GetFile` with *Keep Source File = true* re-reads the same file on every poll, which floods the topic with duplicates. `GetFile` with *Keep Source File = false* deletes your data. ListFile + FetchFile is the standard NiFi pattern: it is stateful (each file once), doesn't destroy anything and can be spread across a NiFi cluster.
 
-# Or create a test file
-cat > data/input/test.csv << EOF
-Age,Gender,Education Level,Marital Status,Income,Credit Score,Loan Amount,Loan Purpose,Employment Status,Years at Current Job,Payment History,Debt-to-Income Ratio,Assets Value,Number of Dependents,City,State,Country,Previous Defaults,Marital Status Change,Risk Rating
-49,Male,PhD,Divorced,72799.0,688.0,45713.0,Business,Unemployed,19,Poor,0.15,120228.0,0.0,City1,AS,Cyprus,2.0,2,Low
-EOF
+**Record-oriented processing, no SplitRecord.** Splitting a 15,000-row file into 15,000 FlowFiles adds heavy repository and provenance overhead. NiFi's record processors stream records through a single FlowFile, and `PublishKafkaRecord` still sends one message per record.
+
+**Two Kafka listeners.** Containers use `kafka:29092` and host tools use `localhost:9092`. A single `host.docker.internal` listener only works on Docker Desktop, so the stack would fail on Linux servers and in CI.
+
+**Schema contract at the edge.** The JSON writer uses an explicit Avro schema, so downstream consumers get stable field names and types (int, double, string) no matter how the CSV is inferred.
+
+**Dead-letter instead of dropping.** Malformed files and publish failures are kept, not auto-terminated, so no data is silently lost.
+
+**Durability over latency.** `acks=all` makes the producer wait for the broker to fully commit each write, and snappy compression cuts network and disk use for a small CPU cost.
+
+---
+
+## ⚖️ Trade-offs
+
+| Choice | Benefit | Cost / limitation |
+|---|---|---|
+| No message key (round-robin across partitions) | Even load across partitions | No ordering per entity. Key by a business ID if consumers need ordering. |
+| One FlowFile per input file | High throughput, low overhead | A malformed row fails the whole file, which then goes to the dead-letter folder as a unit |
+| SQL filtering in NiFi | Bad records never reach Kafka | Filtering logic lives in the ingestion layer, so changing it means redeploying the flow |
+| Single broker, replication factor 1 | Light enough for a laptop | No fault tolerance. Production needs at least 3 brokers with `min.insync.replicas=2`. |
+| Schema text embedded in the flow | No extra infrastructure | A schema registry is better for versioning and compatibility checks |
+| Unsecured NiFi UI and PLAINTEXT Kafka | Zero-friction demo | Production needs TLS, authentication (OIDC/LDAP) and SASL on Kafka |
+
+---
+
+## 📈 How it would scale
+
+| Pressure | Change |
+|---|---|
+| **More files / higher volume** | Run a **NiFi cluster**. ListFile runs on the primary node only and load-balances FlowFiles across nodes (round-robin on the ListFile → FetchFile connection), so every node fetches and publishes in parallel. |
+| **Higher Kafka throughput** | Add partitions and brokers. Tune `linger.ms`, `batch.size` and compression on the producer. Scale consumers in a consumer group up to one per partition. |
+| **Schema evolution** | Add **Confluent Schema Registry** and publish **Avro** instead of JSON. Smaller messages and enforced compatibility rules. |
+| **Exactly-once into Kafka** | Turn on `use-transactions` on PublishKafkaRecord and use `read_committed` consumers. |
+| **Sources other than files** | Swap ListFile/FetchFile for ListSFTP/FetchSFTP, ConsumeKafka, or a CDC source such as Debezium. The rest of the flow stays the same. |
+| **Downstream processing** | Consume the topic with **Flink** or **Spark Structured Streaming** for real-time scoring, aggregation, or writes to a lakehouse (Delta Lake or Iceberg). |
+| **Operations** | Export NiFi and Kafka metrics to **Prometheus/Grafana**. Alert on back pressure, consumer lag and dead-letter growth. |
+
+---
+
+## 🗂️ Project structure
+
 ```
-
-NiFi will automatically detect and process the file.
-
----
-
-## 🔧 Processor Configuration Reference
-
-### 1️⃣ GetFile Processor
-
-**Purpose:** Monitors directory and retrieves CSV files
-
-| Property | Value | Description |
-|----------|-------|-------------|
-| **Input Directory** | `/data/input` | Directory to monitor |
-| **File Filter** | `financial_risk_assessment.csv` | Specific filename to process |
-| **Keep Source File** | `false` | Delete file after processing |
-| **Recurse Subdirectories** | `false` | Don't scan subdirectories |
-| **Polling Interval** | `10 sec` | How often to check for files |
-| **Batch Size** | `10` | Max files per poll |
-
-**Relationships:**
-- `success` → SplitRecord
-
----
-
-### 2️⃣ SplitRecord Processor
-
-**Purpose:** Splits CSV file into individual records
-
-| Property | Value | Description |
-|----------|-------|-------------|
-| **Record Reader** | CSVReader | Controller service to parse CSV |
-| **Record Writer** | JsonRecordSetWriter | Output format |
-| **Records Per Split** | `1` | One record per FlowFile |
-
-**Controller Services:**
-
-**CSVReader:**
-| Property | Value |
-|----------|-------|
-| **Schema Access Strategy** | Infer Schema |
-| **Treat First Line as Header** | `true` |
-| **CSV Format** | Custom Format |
-| **Skip Header Line** | `false` |
-
-**Relationships:**
-- `splits` → QueryRecord
-- `original` → LogMessage (for tracking)
-- `failure` → LogMessage
-
----
-
-### 3️⃣ QueryRecord Processor
-
-**Purpose:** Filters and transforms records using SQL
-
-| Property | Value | Description |
-|----------|-------|-------------|
-| **Record Reader** | CSVReader | Input format |
-| **Record Writer** | JsonRecordSetWriter | Output format |
-| **Include Zero Record FlowFiles** | `false` | Drop empty results |
-
-**SQL Query:**
-```sql
-SELECT 
-    Age AS age,
-    Income AS income,
-    "Credit Score" AS credit_score,
-    "Loan Amount" AS loan_amount,
-    "Loan Purpose" AS loan_purpose,
-    "Employment Status" AS employment_status,
-    "Payment History" AS payment_history,
-    "Risk Rating" AS risk_rating
-FROM FLOWFILE
-WHERE Income IS NOT NULL 
-  AND Credit_Score IS NOT NULL
-```
-
-**What it does:**
-- Selects 8 core fields
-- Renames fields to snake_case
-- Filters out records with null income or credit score
-
-**JsonRecordSetWriter:**
-| Property | Value |
-|----------|-------|
-| **Schema Write Strategy** | Do Not Write Schema |
-| **Schema Access Strategy** | Inherit Record Schema |
-| **Pretty Print JSON** | `false` |
-
-**Relationships:**
-- `success` → PublishKafkaRecord_2_6
-- `failure` → LogMessage
-
----
-
-### 4️⃣ PublishKafkaRecord_2_6 Processor
-
-**Purpose:** Publishes records to Kafka topic
-
-| Property | Value | Description |
-|----------|-------|-------------|
-| **Kafka Brokers** | `kafka:9092` | Kafka server address |
-| **Topic Name** | `financial_risk` | Target Kafka topic |
-| **Record Reader** | JsonRecordSetWriter | Input format |
-| **Record Writer** | JsonRecordSetWriter | Output format |
-| **Use Transactions** | `false` | Disable Kafka transactions |
-| **Delivery Guarantee** | Best Effort | Don't wait for acks |
-| **Max Request Size** | `1 MB` | Maximum message size |
-
-**Relationships:**
-- `success` → LogMessage
-- `failure` → LogMessage
-
----
-
-### 5️⃣ LogMessage Processors
-
-**Purpose:** Capture processing logs and errors
-
-| Property | Value | Description |
-|----------|-------|-------------|
-| **Log Level** | `info` | Logging severity |
-| **Log Prefix** | `[Pipeline Step]` | Custom identifier |
-
-**Placement:**
-- After SplitRecord (original relationship)
-- After QueryRecord (failure relationship)
-- After PublishKafkaRecord (success/failure relationships)
-
-**Auto-terminate relationships:** All (since it's a terminal processor)
-
----
-
-## 🧪 Testing the Pipeline
-
-### End-to-End Test
-
-**Step 1: Verify NiFi Flow is Running**
-```bash
-# Check NiFi UI - all processors should be green/running
-```
-
-**Step 2: Start Kafka Consumer**
-```bash
-docker exec -it nifi-kafka-kafka-1 \
-  kafka-console-consumer \
-  --topic financial_risk \
-  --bootstrap-server localhost:9092 \
-  --from-beginning
-```
-
-**Step 3: Add Test CSV File**
-```bash
-cp financial_risk_assessment.csv data/input/
-```
-
-**Step 4: Observe Results**
-
-In Kafka consumer terminal, you should see JSON records streaming:
-```json
-{"age":49,"income":72799.0,"credit_score":688,...}
-{"age":57,"income":55687.0,"credit_score":690,...}
-```
-
-**Step 5: Check Processing Stats**
-
-In NiFi UI:
-- GetFile: Should show files processed
-- SplitRecord: Shows total records split
-- QueryRecord: Shows filtered record count
-- PublishKafkaRecord: Shows messages published
-
----
-
-### Verify Data Quality
-
-Records with null income or credit score should be filtered out:
-
-```bash
-# Count total records in original CSV
-wc -l data/input/financial_risk_assessment.csv
-
-# Count messages in Kafka (should be less due to filtering)
-kafka-console-consumer \
-  --topic financial_risk \
-  --bootstrap-server localhost:9092 \
-  --from-beginning | wc -l
+nifi-kafka-streaming/
+├── docker-compose.yaml            # zookeeper, kafka, kafka-init, nifi, flow-deployer
+├── scripts/
+│   └── deploy_flow.py             # NiFi flow as code (REST API, stdlib only)
+├── nifi-templates/
+│   └── csv-to-kafka.flow.json     # exported flow definition for manual import
+├── data/
+│   ├── input/                     # landing zone (mounted read-only into NiFi)
+│   │   └── financial_risk_assessment.csv
+│   └── dead-letter/               # failed files land here
+└── docs/                          # screenshots
 ```
 
 ---
 
 ## 🔍 Troubleshooting
 
-### Common Issues
-
-**Issue: NiFi UI not accessible**
-```bash
-# Check NiFi logs
-docker logs nifi-kafka-nifi-1
-
-# Wait for: "NiFi has started. The UI is available"
-# Can take 2-3 minutes on first startup
-```
+| Symptom | Fix |
+|---|---|
+| NiFi UI not loading | NiFi takes 1–2 minutes to start. Run `docker compose logs -f nifi` and wait for *"Started Application"*. |
+| No messages in Kafka | Check `docker compose logs flow-deployer`. It should end with *"Flow started"*. Re-run it with `docker compose up flow-deployer`. |
+| Want to re-ingest the same file | ListFile remembers files it has seen. Rename the file, touch it to update its timestamp, or run `docker compose down -v && docker compose up -d`. |
+| Files appearing in `data/dead-letter/` | Open the file and check NiFi's bulletin board (top right of the UI) for the error. |
 
 ---
 
-**Issue: Kafka topic not found**
-```bash
-# List existing topics
-docker exec -it nifi-kafka-kafka-1 \
-  kafka-topics --list --bootstrap-server localhost:9092
-
-# Recreate topic if missing
-docker exec -it nifi-kafka-kafka-1 \
-  kafka-topics --create --topic financial_risk \
-  --bootstrap-server localhost:9092 --partitions 1 --replication-factor 1
-```
-
----
-
-**Issue: No data flowing through NiFi**
-
-1. **Check GetFile processor:**
-   - Right-click → View Configuration → Properties
-   - Verify Input Directory matches mounted volume: `/data/input`
-   - Check File Filter matches your CSV filename
-
-2. **Check file permissions:**
-   ```bash
-   # Ensure NiFi can read files
-   chmod -R 755 data/input/
-   ```
-
-3. **View processor logs:**
-   - Right-click processor → View Status History
-   - Check for error messages
-
----
-
-**Issue: PublishKafkaRecord fails**
-
-**Error:** "Connection refused to kafka:9092"
-
-**Solution:**
-```bash
-# Verify Kafka is running
-docker compose ps kafka
-
-# Check Kafka logs
-docker logs nifi-kafka-kafka-1
-
-# Restart Kafka if needed
-docker compose restart kafka
-```
-
----
-
-**Issue: QueryRecord SQL errors**
-
-**Error:** "Lexical error at line X, column Y"
-
-**Solution:** Ensure column names use underscores (not spaces):
-- ✅ `credit_score`
-- ❌ `Credit Score`
-
-Check CSVReader normalizes column names by replacing spaces with underscores.
-
----
-
-### Viewing Logs
-
-```bash
-# All services
-docker compose logs -f
-
-# Specific service
-docker compose logs -f nifi
-docker compose logs -f kafka
-
-# Last 100 lines
-docker compose logs --tail=100 nifi
-```
-
----
-
-### Resetting the Environment
-
-```bash
-# Stop all services
-docker compose down
-
-# Remove all data (CAUTION: deletes volumes)
-docker compose down -v
-
-# Rebuild and restart
-docker compose up -d --build
-```
-
----
-
-## 📊 Monitoring & Validation
-
-### NiFi Metrics
-
-Access NiFi UI and check:
-- **Flow Statistics**: View data rates (MB/sec, records/sec)
-- **Processor Status**: Green = running, Red = error
-- **Queue Counts**: Shows data buffering between processors
-- **Provenance**: Click any processor → View Data Provenance for lineage
-
-### Kafka Metrics
-
-```bash
-# Check topic details
-docker exec -it nifi-kafka-kafka-1 \
-  kafka-topics --describe --topic financial_risk \
-  --bootstrap-server localhost:9092
-
-# Consumer group lag (if you have consumer groups)
-kafka-consumer-groups --bootstrap-server localhost:9092 \
-  --group your-consumer-group --describe
-```
-
----
-
-## 🎓 Learning Outcomes
-
-This project demonstrates:
-
-✅ **Real-time data streaming** with Apache Kafka  
-✅ **Event-driven architecture** for decoupled systems  
-✅ **Visual data pipeline development** with Apache NiFi  
-✅ **SQL-based data transformation** in streaming context  
-✅ **Data quality enforcement** at ingestion layer  
-✅ **Containerized microservices** with Docker Compose  
-✅ **Schema evolution** handling (CSV → JSON transformation)  
-
----
-
-## 📝 Next Steps
-
-After running the pipeline, consider:
-
-1. **Add Kafka Consumers:**
-   - Build Python/Java consumer applications
-   - Integrate with analytics dashboards
-   - Feed data to ML models
-
-2. **Scale the Pipeline:**
-   - Increase Kafka partitions for parallel processing
-   - Add NiFi cluster nodes
-   - Implement backpressure handling
-
-3. **Enhance Data Quality:**
-   - Add more SQL validation rules in QueryRecord
-   - Implement schema validation
-   - Add data enrichment processors
-
-4. **Production Hardening:**
-   - Enable Kafka SSL/TLS encryption
-   - Implement NiFi authentication
-   - Add monitoring with Prometheus/Grafana
-   - Set up alerting for pipeline failures
-
----
-
-## 🤝 Contributing
-
-Found an issue or want to improve the pipeline? 
-
-1. Fork the repository
-2. Create a feature branch
-3. Submit a pull request
-
----
-
-## 📧 Support
-
-For issues or questions:
-- **GitHub Issues**: [Create an issue](https://github.com/crypticwisdom/nifi-kafka-streaming/issues)
-- **Email**: crypticwisdom84@gmail.com
-
----
-
-**Built with ❤️ to demonstrate modern streaming data engineering**
-
-**Tech Stack**: Apache NiFi • Apache Kafka • Docker • SQL
+<sub>Built by <a href="https://github.com/crypticwisdom">Wisdom Nwachukwu Ndubuisi</a> · Senior Data Engineer</sub>
